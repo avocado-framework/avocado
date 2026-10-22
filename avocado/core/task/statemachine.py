@@ -12,6 +12,12 @@ from avocado.core.utils import messages
 LOG = logging.getLogger(__name__)
 
 
+#: a runner process normally sends its finished message before exiting so allow
+#: the status server a delivery grace period, but never let a missing
+#: terminal message stall the state machine indefinitely
+DEFAULT_TERMINAL_MESSAGE_TIMEOUT = 300.0
+
+
 class TaskStateMachine:
     """Represents all phases that a task can go through its life."""
 
@@ -246,6 +252,83 @@ class Worker:
                 self._state_machine._status_repo.process_message(log_message)
                 self._state_machine._status_repo.process_message(finish_message)
 
+    async def _get_terminal_task_data(self, runtime_task):
+        """Return terminal task data, synthesizing an error when it is lost."""
+        task_id = str(runtime_task.task.identifier)
+        status_repo = self._state_machine._status_repo
+        try:
+            return await status_repo.wait_for_task_finished(
+                task_id, DEFAULT_TERMINAL_MESSAGE_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            async with self._state_machine.lock:
+                # A job-wide termination worker may have removed the task while
+                # this worker was waiting. In that case it owns terminal status
+                # generation, and must not be raced by a synthetic ERROR here.
+                if runtime_task not in self._state_machine.monitored:
+                    return None
+
+                # A real finished message may arrive between timeout expiry and
+                # lock acquisition and should take precedence over a synthetic
+                # error. The lock acquisition above is the only await in this
+                # recovery path, so rechecking here makes the decision and
+                # synthetic insertion atomic on this event loop.
+                finished_data = status_repo.get_finished_task_data(task_id)
+                if finished_data is not None:
+                    return finished_data
+
+                task_data = status_repo.get_all_task_data(task_id) or []
+                recent_events = [
+                    {
+                        key: event.get(key)
+                        for key in ("status", "type", "time", "result")
+                        if key in event
+                    }
+                    for event in task_data[-10:]
+                ]
+                reason = (
+                    "Task runner exited without sending a finished status message "
+                    f"within {DEFAULT_TERMINAL_MESSAGE_TIMEOUT:g} seconds"
+                )
+                repository_status = status_repo.get_task_status(task_id)
+                job_id = runtime_task.task.job_id
+                log_message = messages.LogMessage.get(
+                    f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())} | "
+                    f"Runner error: {reason}",
+                    id=task_id,
+                    job_id=job_id,
+                )
+                finish_message = messages.FinishedMessage.get(
+                    "error",
+                    reason,
+                    id=task_id,
+                    job_id=job_id,
+                    repository_status=repository_status,
+                    status_event_count=len(task_data),
+                    recent_status_events=recent_events,
+                )
+                # provide a started message if none
+                if status_repo.get_task_status(task_id) is None:
+                    start_message = messages.StartedMessage.get(
+                        output_dir=runtime_task.task.runnable.output_dir,
+                        id=task_id,
+                        job_id=job_id,
+                    )
+                    status_repo.process_message(start_message)
+                # do not yield here to atomize the task finalization
+                status_repo.process_message(log_message)
+                status_repo.process_message(finish_message)
+            LOG.error(
+                'Task "%s": %s (repository status=%r, event count=%d, '
+                "recent events=%r)",
+                task_id,
+                reason,
+                repository_status,
+                len(task_data),
+                recent_events,
+            )
+            return status_repo.get_finished_task_data(task_id)
+
     async def bootstrap(self):
         """Reads from requested, moves into triaging."""
         try:
@@ -276,8 +359,7 @@ class Worker:
             requirements_ok = await self._spawner.check_task_requirements(runtime_task)
             if requirements_ok:
                 LOG.debug(
-                    'Task "%s": requirements OK (will proceed to check '
-                    "dependencies)",
+                    'Task "%s": requirements OK (will proceed to check dependencies)',
                     runtime_task.task.identifier,
                 )
             else:
@@ -448,22 +530,13 @@ class Worker:
                 runtime_task.task.identifier,
             )
 
-        # latest running messages must not obscure the task's finished result if any
-        latest_task_data = (
-            self._state_machine._status_repo.get_finished_task_data(
-                str(runtime_task.task.identifier)
-            )
-            or {}
-        )
-        # or maybe its results are not available yet
-        while latest_task_data.get("result") is None:
-            await asyncio.sleep(0.1)
-            latest_task_data = (
-                self._state_machine._status_repo.get_finished_task_data(
-                    str(runtime_task.task.identifier)
-                )
-                or {}
-            )
+        # If the runner exited without sending a finished result, bound the grace
+        # period and turn that runner protocol failure into a clear ERROR.
+        latest_task_data = await self._get_terminal_task_data(runtime_task)
+        if latest_task_data is None:
+            # A terminating worker took ownership while terminal status was
+            # being reconciled.
+            return
         if runtime_task.task.category != "test":
             async with self._state_machine.cache_lock:
                 await self._spawner.update_requirement_cache(
