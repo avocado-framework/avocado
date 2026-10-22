@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from avocado.core.nrunner.runnable import Runnable
+from avocado.core.result import Result
 from avocado.core.status.repo import StatusRepo
 from avocado.core.utils import messages
 from avocado.plugins import runner_nrunner
@@ -239,6 +240,58 @@ class RunnerStatusUpdate(unittest.IsolatedAsyncioTestCase):
                 await updater
 
         self.assertEqual(handler.return_value.process_message.call_count, 2)
+
+    async def test_wait_for_status_journal_tracks_actual_backlog(self):
+        runner = self.runner_with_logs(1)
+        runner.status_updater_task = asyncio.current_task()
+        drain = asyncio.create_task(runner._wait_for_status_journal())
+        # On Python 3.9-3.11, wait_for() schedules the first poll in another task.
+        await asyncio.sleep(0.05)
+        self.assertFalse(drain.done())
+
+        runner.status_repo.status_journal_summary_pop()
+        await asyncio.wait_for(drain, 0.5)
+
+    def runner_for_shutdown(self):
+        runner = self.runner_with_logs(1)
+        runner.status_server = Mock(spec=runner_nrunner.StatusServer)
+        runner.status_server_task = asyncio.create_task(asyncio.Event().wait())
+        job = Mock(result=Result("job", None))
+        job.result.tests_total = 1
+        return runner, job
+
+    async def test_shutdown_reconciles_results_on_updater_failure(self):
+        runner, job = self.runner_for_shutdown()
+        runner.status_updater_task = asyncio.get_running_loop().create_future()
+        shutdown = asyncio.create_task(runner._shutdown_status_server(job))
+        await asyncio.sleep(0.05)
+
+        error = OSError("updater failed")
+        runner.status_updater_task.set_exception(error)
+        with self.assertRaises(OSError) as raised:
+            await asyncio.wait_for(shutdown, 0.5)
+        self.assertIs(raised.exception, error)
+        self.assertEqual(job.result.skipped, 1)
+        runner.status_server.close.assert_called_once_with()
+        runner.status_server.wait_closed.assert_awaited_once_with()
+        self.assertTrue(runner.status_server_task.cancelled())
+
+    async def test_shutdown_stops_updater_before_reconciling_on_timeout(self):
+        runner, job = self.runner_for_shutdown()
+        runner._STATUS_JOURNAL_DRAIN_TIMEOUT = 0.02
+
+        async def updater():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                self.assertEqual(job.result.skipped, 0)
+
+        runner.status_updater_task = asyncio.create_task(updater())
+        with self.assertLogs(runner_nrunner.LOG_JOB, level="WARNING") as logs:
+            await asyncio.wait_for(runner._shutdown_status_server(job), 0.5)
+        self.assertIn("still contains 1 message", logs.output[0])
+        self.assertTrue(runner.status_updater_task.cancelled())
+        self.assertEqual(job.result.skipped, 1)
 
 
 def _put_logs_and_finish(queue, logs, delay=0):
