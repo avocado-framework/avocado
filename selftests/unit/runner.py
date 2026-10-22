@@ -240,6 +240,15 @@ class RunnerStatusUpdate(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(handler.return_value.process_message.call_count, 2)
 
+    async def test_wait_for_status_journal_tracks_actual_backlog(self):
+        runner = self.runner_with_logs(1)
+        drain = asyncio.create_task(runner._wait_for_status_journal())
+        await asyncio.sleep(0)
+        self.assertFalse(drain.done())
+
+        runner.status_repo.status_journal_summary_pop()
+        await asyncio.wait_for(drain, 0.5)
+
 
 def _put_logs_and_finish(queue, logs, delay=0):
     time.sleep(delay)

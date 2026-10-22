@@ -127,7 +127,7 @@ TEST_SIZE = {
     "job-api-check-tmp-directory-exists": 1,
     "nrunner-interface": 90,
     "nrunner-requirement": 28,
-    "unit": 1094,
+    "unit": 1095,
     "jobs": 11,
     "functional-parallel": 375,
     "functional-serial": 7,
