@@ -130,6 +130,20 @@ class TaskStateMachine:
         for task in to_remove:
             await self.finish_task(task, status_reason)
 
+    def _finish_task_unlocked(self, runtime_task, status_reason=None):
+        """Finish a task while the caller holds the state-machine lock."""
+        if runtime_task not in self.finished:
+            if status_reason:
+                runtime_task.status = status_reason
+                LOG.debug(
+                    'Task "%s" finished with status: %s',
+                    runtime_task.task.identifier,
+                    status_reason,
+                )
+            else:
+                LOG.debug('Task "%s" finished', runtime_task.task.identifier)
+            self.finished.append(runtime_task)
+
     async def finish_task(self, runtime_task, status_reason=None):
         """Include a task to the finished queue with a specific reason.
 
@@ -140,17 +154,22 @@ class TaskStateMachine:
         :param status_reason: string reason. Optional.
         """
         async with self._lock:
-            if runtime_task not in self.finished:
-                if status_reason:
-                    runtime_task.status = status_reason
-                    LOG.debug(
-                        'Task "%s" finished with status: %s',
-                        runtime_task.task.identifier,
-                        status_reason,
-                    )
-                else:
-                    LOG.debug('Task "%s" finished', runtime_task.task.identifier)
-                self.finished.append(runtime_task)
+            self._finish_task_unlocked(runtime_task, status_reason)
+
+    async def finish_monitored_task(self, runtime_task, status_reason=None):
+        """Atomically move a monitored task to the finished queue.
+
+        A task can concurrently be removed from ``monitored`` by a worker
+        terminating the job. In that case the terminating worker owns the
+        task and this returns ``False``.
+        """
+        async with self._lock:
+            try:
+                self.monitored.remove(runtime_task)
+            except ValueError:
+                return False
+            self._finish_task_unlocked(runtime_task, status_reason)
+        return True
 
 
 class Worker:
@@ -396,18 +415,20 @@ class Worker:
 
     async def monitor(self):
         """Reads from started, moves into finished."""
-        try:
-            async with self._state_machine.lock:
+        async with self._state_machine.lock:
+            try:
                 runtime_task = self._state_machine.started.pop(0)
-        except IndexError:
-            return
+            except IndexError:
+                return
+            # Keep the transition atomic and the task represented until its terminal
+            # status has been reconciled. In particular, do not leave a task in no
+            # queue while waiting for a potentially delayed finished message.
+            self._state_machine.monitored.append(runtime_task)
 
         if self._spawner.is_task_alive(runtime_task):
             LOG.debug(
                 'Task "%s" is alive at monitor phase', runtime_task.task.identifier
             )
-            async with self._state_machine.lock:
-                self._state_machine._monitored.append(runtime_task)
             try:
                 if runtime_task.execution_timeout is None:
                     remaining = None
@@ -419,12 +440,6 @@ class Worker:
                 await self._send_finished_tasks_message(
                     [runtime_task], "Timeout reached"
                 )
-            async with self._state_machine.lock:
-                try:
-                    self._state_machine.monitored.remove(runtime_task)
-                except ValueError:
-                    # runtime_task has been terminated, there is no need to continue
-                    return
         else:
             LOG.debug(
                 'Task "%s" was very short lived, this may be '
@@ -455,14 +470,18 @@ class Worker:
                     runtime_task, latest_task_data["result"].upper()
                 )
         runtime_task.result = latest_task_data["result"]
+        finalized = await self._state_machine.finish_monitored_task(
+            runtime_task, RuntimeTaskStatus.FINISHED
+        )
+        if not finalized:
+            # A terminating worker already removed this task.
+            return
         result_stats = set(
             key.upper() for key in self._state_machine._status_repo.result_stats.keys()
         )
         if self._failfast and not result_stats.isdisjoint(STATUSES_NOT_OK):
             await self._state_machine.abort(RuntimeTaskStatus.FAILFAST)
             raise JobFailFast("Interrupting job (failfast).")
-
-        await self._state_machine.finish_task(runtime_task, RuntimeTaskStatus.FINISHED)
 
     async def _terminate_task(self, runtime_task, task_status):
         runtime_task.status = task_status
