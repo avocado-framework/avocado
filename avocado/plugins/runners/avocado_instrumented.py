@@ -8,7 +8,11 @@ import traceback
 
 from avocado.core.exceptions import TestInterrupt
 from avocado.core.nrunner.app import BaseRunnerApp
-from avocado.core.nrunner.runner import RUNNER_RUN_CHECK_INTERVAL, BaseRunner
+from avocado.core.nrunner.runner import (
+    RUNNER_RUN_CHECK_INTERVAL,
+    RUNNER_RUN_STATUS_INTERVAL,
+    BaseRunner,
+)
 from avocado.core.test import TestID
 from avocado.core.tree import TreeNodeEnvOnly
 from avocado.core.utils import loader, messages
@@ -87,6 +91,14 @@ class AvocadoInstrumentedTestRunner(BaseRunner):
             cls.signal_handler(signal.SIGTERM, None)
 
     @classmethod
+    def _wait_for_exit(cls, process):
+        # A forked child can close its sentinel early, causing even a timed
+        # join() to block in waitpid(). Only poll for actual process exit.
+        deadline = time.monotonic() + cls.PROCESS_JOIN_TIMEOUT
+        while process.is_alive() and time.monotonic() < deadline:
+            time.sleep(RUNNER_RUN_CHECK_INTERVAL)
+
+    @classmethod
     def _cleanup_process(cls, process):
         """
         Reap a child eventually terminating it if it outlives the runner.
@@ -101,13 +113,13 @@ class AvocadoInstrumentedTestRunner(BaseRunner):
         try:
             if process.pid is None:
                 return
-            process.join(cls.PROCESS_JOIN_TIMEOUT)
+            cls._wait_for_exit(process)
             if process.is_alive():
                 process.terminate()
-                process.join(cls.PROCESS_JOIN_TIMEOUT)
+                cls._wait_for_exit(process)
             if process.is_alive() and hasattr(process, "kill"):
                 process.kill()
-                process.join(cls.PROCESS_JOIN_TIMEOUT)
+                cls._wait_for_exit(process)
             if not process.is_alive():
                 process.close()
         except (AssertionError, OSError, ValueError):
@@ -223,15 +235,20 @@ class AvocadoInstrumentedTestRunner(BaseRunner):
             )
 
     @staticmethod
-    def _monitor(queue):
-        while True:
-            time.sleep(RUNNER_RUN_CHECK_INTERVAL)
-            if queue.empty():
+    def _monitor(process, queue):
+        """Forward queued messages even if the child has already exited."""
+        reader = queue._reader  # pylint: disable=protected-access
+        while process.is_alive() or not queue.empty():
+            if not reader.poll(RUNNER_RUN_STATUS_INTERVAL):
                 yield messages.RunningMessage.get()
             else:
                 try:
                     message = queue.get()
                 except EOFError:
+                    # The pipe can close just before the exit code is available.
+                    AvocadoInstrumentedTestRunner._wait_for_exit(process)
+                    if not process.is_alive():
+                        break
                     yield messages.FinishedMessage.get(
                         "error",
                         fail_reason="Instrumented test message queue closed without "
@@ -242,7 +259,15 @@ class AvocadoInstrumentedTestRunner(BaseRunner):
                 if message.get("type") != "early_state":
                     yield message
                 if message.get("status") == "finished":
-                    break
+                    return
+
+        yield messages.FinishedMessage.get(
+            "error",
+            fail_reason=f"Instrumented test process PID {process.pid} exited with "
+            f"code {process.exitcode} without sending a finished message",
+            returncode=process.exitcode,
+            fail_class="InstrumentedTestProcessError",
+        )
 
     def run(self, runnable):
         # pylint: disable=W0201
@@ -262,14 +287,14 @@ class AvocadoInstrumentedTestRunner(BaseRunner):
             # writer before the parent closes its copy
             self._close_parent_queue_writer(queue)
 
-            yield from self._monitor(queue)
+            yield from self._monitor(process, queue)
 
         except TestInterrupt:
             if process is not None and process.pid is not None:
                 self._close_parent_queue_writer(queue)
                 if process.is_alive():
                     process.terminate()
-                yield from self._monitor(queue)
+                yield from self._monitor(process, queue)
             else:
                 yield messages.FinishedMessage.get(
                     "error",

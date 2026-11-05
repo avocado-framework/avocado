@@ -1,7 +1,14 @@
+import multiprocessing
+import os
+import signal
 import sys
+import time
 import unittest
+from unittest.mock import patch
 
 from avocado.core.nrunner.runnable import Runnable
+from avocado.core.utils import messages
+from avocado.plugins.runners.avocado_instrumented import AvocadoInstrumentedTestRunner
 from selftests.utils import skipUnlessPathExists
 
 
@@ -204,3 +211,127 @@ class PickRunner(unittest.TestCase):
 
     def test_pick_runner_command_empty(self):
         self.assertFalse(Runnable.pick_runner_command(self.kind, {}))
+
+
+def _put_logs_and_finish(queue, logs, delay=0):
+    time.sleep(delay)
+    for log in logs:
+        queue.put(messages.LogMessage.get(log))
+    queue.put(messages.FinishedMessage.get("pass"))
+
+
+def _exit_without_finished(queue, delay):
+    queue.close()
+    time.sleep(delay)
+    os._exit(7)  # pylint: disable=protected-access
+
+
+class InstrumentedRunnerMonitorTest(unittest.TestCase):
+    def setUp(self):
+        self.runner = AvocadoInstrumentedTestRunner()
+        self.context = (
+            multiprocessing.get_context("fork")
+            if os.name != "nt"
+            else multiprocessing.get_context()
+        )
+        self.process = None
+        self.queue = self.context.SimpleQueue()
+        self.addCleanup(self.runner._close_queue, self.queue)
+
+    def start_process(self, target, *args, close_writer=True):
+        self.process = self.context.Process(target=target, args=(self.queue, *args))
+        self.process.start()
+        self.addCleanup(self.runner._cleanup_process, self.process)
+        if close_writer:
+            self.runner._close_parent_queue_writer(self.queue)
+
+    def monitor(self):
+        def timeout(_signum, _frame):
+            self.fail("Monitor timed out")
+
+        if hasattr(signal, "SIGALRM"):
+            previous = signal.signal(signal.SIGALRM, timeout)
+            self.addCleanup(signal.signal, signal.SIGALRM, previous)
+            signal.alarm(5)
+            self.addCleanup(signal.alarm, 0)
+        return list(self.runner._monitor(self.process, self.queue))
+
+    def test_forwards_queued_result_after_child_exit(self):
+        """The child can exit before the monitor reads its last log and result."""
+        self.start_process(_put_logs_and_finish, ["last log"])
+        self.process.join(5)
+        self.assertFalse(self.process.is_alive())
+
+        output = self.monitor()
+
+        self.assertEqual(
+            [item.get("log") for item in output if item.get("type") == "log"],
+            [b"last log"],
+        )
+        self.assertEqual(output[-1]["result"], "pass")
+
+    def test_dead_child_without_finished_becomes_error(self):
+        """EOF can arrive just before the child's exit code is available."""
+        self.start_process(_exit_without_finished, 0.05)
+
+        output = self.monitor()
+
+        self.assertEqual(output[-1]["status"], "finished")
+        self.assertEqual(output[-1]["result"], "error")
+        self.assertEqual(output[-1]["returncode"], 7)
+        self.assertIn("without sending a finished message", output[-1]["fail_reason"])
+
+    def test_dead_child_with_another_writer_open(self):
+        """An inherited queue writer can prevent EOF after the child exits."""
+        self.start_process(_exit_without_finished, 0, close_writer=False)
+
+        output = self.monitor()
+
+        self.assertEqual(output[-1]["result"], "error")
+        self.assertEqual(output[-1]["returncode"], 7)
+
+    def test_closed_queue_with_live_child_becomes_error(self):
+        """A child can close its queue and hang during shutdown."""
+        self.start_process(_exit_without_finished, 10)
+
+        output = self.monitor()
+
+        self.assertTrue(self.process.is_alive())
+        self.assertEqual(output[-1]["result"], "error")
+        self.assertEqual(output[-1]["fail_class"], "InstrumentedTestMessageQueueError")
+
+    def test_early_sentinel_does_not_stop_queue_drain(self):
+        """A forked child can close its sentinel before filling the pipe."""
+        # A 1 MiB log can fill the queue pipe. If the parent waits for exit,
+        # the child can deadlock waiting for the parent to read the log.
+        log_size = 1024 * 1024
+        # Delay the first write to give the parent time to patch the sentinel.
+        self.start_process(_put_logs_and_finish, ["x" * log_size], 0.1)
+
+        # The sentinel normally becomes readable when the child exits.
+        # Closing a separate pipe's writer makes its reader report EOF
+        # immediately while the real message queue stays open.
+        reader, writer = self.context.Pipe(duplex=False)
+        writer.close()
+
+        # Patch the read-only Process.sentinel property on the class.
+        # Give Popen the same file descriptor because a timed join() checks
+        # Popen.sentinel directly and can block in waitpid() once it is ready.
+        with reader, patch.object(
+            type(self.process), "sentinel", reader.fileno()
+        ), patch.object(self.process._popen, "sentinel", reader.fileno()):
+            output = self.monitor()
+
+        self.assertIn(log_size, [len(item["log"]) for item in output if "log" in item])
+        self.assertEqual(output[-1]["result"], "pass")
+
+    def test_drains_log_burst_without_one_message_per_poll_delay(self):
+        """The monitor must drain a burst without sleeping between queued logs."""
+        message_count = 500
+        self.start_process(_put_logs_and_finish, ["log"] * message_count)
+
+        output = self.monitor()
+
+        logs = [item for item in output if item.get("type") == "log"]
+        self.assertEqual(len(logs), message_count)
+        self.assertEqual(output[-1]["result"], "pass")
