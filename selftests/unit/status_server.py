@@ -24,6 +24,28 @@ class StatusServerTest(IsolatedAsyncioTestCase):
                 writer.wait_closed.assert_awaited_once_with()
                 self.assertNotIn(writer, server._connections)
 
+    async def test_unterminated_finished_message_is_ignored_until_retried(self):
+        repo = StatusRepo("job")
+        server = StatusServer("127.0.0.1:8888", repo)
+        finished = (
+            b'{"id": "1-foo", "job_id": "job", "status": "finished", '
+            b'"time": 2, "result": "pass"}'
+        )
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            b'{"id": "1-foo", "job_id": "job", "status": "started", '
+            b'"time": 1, "output_dir": "/tmp"}\n' + finished
+        )
+        reader.feed_eof()
+        await server.cb(reader, None)
+        self.assertEqual(repo.get_task_status("1-foo"), "started")
+
+        retry_reader = asyncio.StreamReader()
+        retry_reader.feed_data(finished + b"\n")
+        retry_reader.feed_eof()
+        await server.cb(retry_reader, None)
+        self.assertEqual(repo.get_finished_task_data("1-foo")["result"], "pass")
+
     async def test_callback_closes_client_on_processing_error(self):
         repo = Mock()
         repo.process_raw_message.side_effect = RuntimeError("unexpected failure")
