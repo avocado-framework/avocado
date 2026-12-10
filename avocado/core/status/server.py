@@ -99,7 +99,9 @@ class StatusServer:
                     LOG.warning("I/O error reading status message: %s", e)
                     return
                 else:
-                    if not raw_message:
+                    # At EOF, readline() can return a final fragment without a newline
+                    # so reject such partial raw messages to avoid resend duplication.
+                    if not raw_message.endswith(b"\n"):
                         return
                     try:
                         self._repo.process_raw_message(raw_message)
