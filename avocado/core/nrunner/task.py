@@ -122,11 +122,13 @@ class TaskStatusService:
             LOG.debug("Connected to task status service at %s", self.uri)
 
     def post(self, status):
-        data = json_dumps(status)
+        data = (json_dumps(status) + "\n").encode("ascii")
         task_id = status.get("id")
         task_status = status.get("status")
         try:
-            self.connection.sendall(data.encode("ascii") + "\n".encode("ascii"))
+            # A status message is newline framed. A plain send() is allowed
+            # to write only part of it and silently corrupt the stream so use sendall().
+            self.connection.sendall(data)
         except OSError as error:
             LOG.warning(
                 "Failed to send task status message to %s "
@@ -135,14 +137,14 @@ class TaskStatusService:
                 self.uri,
                 task_id,
                 task_status,
-                len(data) + 1,
+                len(data),
                 self.timeout,
                 error,
             )
             self._close_connection()
             try:
                 self._create_connection(retry=False)
-                self.connection.sendall(data.encode("ascii") + "\n".encode("ascii"))
+                self.connection.sendall(data)
             except OSError as reconnect_error:
                 self._close_connection()
                 LOG.warning(
@@ -152,7 +154,7 @@ class TaskStatusService:
                     self.uri,
                     task_id,
                     task_status,
-                    len(data) + 1,
+                    len(data),
                     reconnect_error,
                 )
                 return False

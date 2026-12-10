@@ -13,6 +13,15 @@ class TaskStatusServiceTest(unittest.TestCase):
         self.status = {"id": "1-example", "status": "running"}
         self.data = (json_dumps(self.status) + "\n").encode("ascii")
 
+    def test_post_sends_the_complete_framed_message(self):
+        connection = Mock()
+        self.service._connection = connection
+
+        self.assertTrue(self.service.post(self.status))
+
+        connection.sendall.assert_called_once_with(self.data)
+        connection.send.assert_not_called()
+
     def test_post_reconnects_and_resends_after_connection_error(self):
         old_connection = Mock()
         old_connection.sendall.side_effect = BrokenPipeError("closed")
