@@ -252,8 +252,13 @@ class AvocadoInstrumentedTestRunner(BaseRunner):
         queue = None
         process = None
         try:
-            queue = multiprocessing.SimpleQueue()
-            process = multiprocessing.Process(
+            context = (
+                multiprocessing.get_context("fork")
+                if "fork" in multiprocessing.get_all_start_methods()
+                else multiprocessing.get_context()
+            )
+            queue = context.SimpleQueue()
+            process = context.Process(
                 target=self._run_avocado, args=(self.runnable, queue)
             )
 

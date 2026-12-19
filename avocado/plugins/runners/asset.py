@@ -1,6 +1,6 @@
 import sys
 import time
-from multiprocessing import Process, SimpleQueue, set_start_method
+from multiprocessing import get_all_start_methods, get_context, set_start_method
 
 from avocado.core.nrunner.app import BaseRunnerApp
 from avocado.core.nrunner.runner import RUNNER_RUN_STATUS_INTERVAL, BaseRunner
@@ -76,8 +76,13 @@ class AssetRunner(BaseRunner):
 
             # let's spawn it to another process to be able to update the
             # status messages and avoid the Asset to lock this process
-            queue = SimpleQueue()
-            process = Process(
+            context = (
+                get_context("fork")
+                if "fork" in get_all_start_methods()
+                else get_context()
+            )
+            queue = context.SimpleQueue()
+            process = context.Process(
                 target=self._fetch_asset,
                 args=(
                     name,
