@@ -161,14 +161,19 @@ class SysinfoRunner(BaseRunner):
             yield messages.FinishedMessage.get("error")
 
         try:
-            queue = multiprocessing.SimpleQueue()
+            context = (
+                multiprocessing.get_context("fork")
+                if "fork" in multiprocessing.get_all_start_methods()
+                else multiprocessing.get_context()
+            )
+            queue = context.SimpleQueue()
             if self.runnable.uri == "pre":
                 sysinfo = PreSysInfo(self.runnable.config, sysinfo_config, queue)
             else:
                 sysinfo = PostSysInfo(
                     self.runnable.config, sysinfo_config, queue, test_fail
                 )
-            sysinfo_process = multiprocessing.Process(target=sysinfo.collect)
+            sysinfo_process = context.Process(target=sysinfo.collect)
 
             sysinfo_process.start()
 

@@ -2,7 +2,7 @@ import asyncio
 import logging
 import sys
 import time
-from multiprocessing import Process, SimpleQueue, set_start_method
+from multiprocessing import get_all_start_methods, get_context, set_start_method
 
 from avocado.core.nrunner.app import BaseRunnerApp
 from avocado.core.nrunner.runner import RUNNER_RUN_STATUS_INTERVAL, BaseRunner
@@ -57,8 +57,15 @@ class PodmanImageRunner(BaseRunner):
             reason = "uri identifying the podman image is required"
             yield messages.FinishedMessage.get("error", reason)
         else:
-            queue = SimpleQueue()
-            process = Process(target=self._run_podman_pull, args=(runnable.uri, queue))
+            context = (
+                get_context("fork")
+                if "fork" in get_all_start_methods()
+                else get_context()
+            )
+            queue = context.SimpleQueue()
+            process = context.Process(
+                target=self._run_podman_pull, args=(runnable.uri, queue)
+            )
             try:
                 process.start()
             except Exception as ex:  # pylint: disable=broad-except

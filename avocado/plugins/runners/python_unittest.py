@@ -154,8 +154,13 @@ class PythonUnittestRunner(BaseRunner):
         self.runnable = runnable
         try:
             yield messages.StartedMessage.get()
-            queue = multiprocessing.SimpleQueue()
-            process = multiprocessing.Process(
+            context = (
+                multiprocessing.get_context("fork")
+                if "fork" in multiprocessing.get_all_start_methods()
+                else multiprocessing.get_context()
+            )
+            queue = context.SimpleQueue()
+            process = context.Process(
                 target=self._run_unittest,
                 args=(self.module_path, self.module_class_method, queue),
             )
