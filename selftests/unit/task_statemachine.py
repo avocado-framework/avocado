@@ -8,6 +8,7 @@ from avocado.core.nrunner.task import Task
 from avocado.core.status.repo import StatusRepo
 from avocado.core.task.runtime import RuntimeTask
 from avocado.core.task.statemachine import TaskStateMachine, Worker
+from avocado.plugins.spawners.lxc import LXCSpawner
 
 JOB_ID = "0000000000000000000000000000000000000000"
 
@@ -47,6 +48,69 @@ def make_started_state():
 
 
 class WorkerTerminalStatus(IsolatedAsyncioTestCase):
+    async def test_finished_task_is_not_terminated_after_its_deadline(self):
+        runtime_task, status_repo, state_machine = make_started_state()
+        status_repo.process_message(
+            {
+                "id": "1-noop",
+                "job_id": JOB_ID,
+                "status": "finished",
+                "result": "pass",
+                "time": 1.0,
+            }
+        )
+        # The deadline has expired, but the task has already reported success.
+        runtime_task.execution_timeout = 0
+        runtime_task.spawner_handle = "c1"
+        runtime_task.lxc_task_pid = 123
+        spawner = LXCSpawner({})
+        with (
+            patch.object(LXCSpawner, "slots_cache", {"c1": True}),
+            patch(
+                "avocado.plugins.spawners.lxc.os.waitpid",
+                side_effect=[(0, 0), (123, 0)],
+            ),
+            patch.object(spawner, "terminate_task") as terminate_task,
+        ):
+            await asyncio.wait_for(Worker(state_machine, spawner).monitor(), 0.5)
+            terminate_task.assert_not_awaited()
+            with spawner.reserve_slot(RuntimeTask(runtime_task.task)) as slot:
+                self.assertEqual(slot, "c1")
+
+        self.assertEqual(runtime_task.result, "pass")
+        self.assertEqual(state_machine.finished, [runtime_task])
+        self.assertEqual(state_machine.monitored, [])
+
+    async def test_shared_identifier_does_not_skip_spawner_wait(self):
+        for add_dynamically in (False, True):
+            with self.subTest(add_dynamically=add_dynamically):
+                runtime_task, status_repo, state_machine = make_started_state()
+                duplicate = RuntimeTask(runtime_task.task)
+                if add_dynamically:
+                    await state_machine.add_new_task(duplicate)
+                else:
+                    state_machine = TaskStateMachine(
+                        [runtime_task, duplicate], status_repo
+                    )
+                    state_machine.requested.clear()
+                    state_machine.started.append(runtime_task)
+                # This result may belong to the other task with the same ID.
+                status_repo.process_message(
+                    {
+                        "id": "1-noop",
+                        "job_id": JOB_ID,
+                        "status": "finished",
+                        "result": "pass",
+                        "time": 1.0,
+                    }
+                )
+                runtime_task.execution_timeout = 0
+                spawner = FakeSpawner(alive=True)
+
+                await asyncio.wait_for(Worker(state_machine, spawner).monitor(), 0.5)
+
+                self.assertEqual(spawner.terminated, [runtime_task])
+
     async def test_late_running_message_does_not_obscure_result(self):
         """A late heartbeat must not hide a stored result from the worker."""
         runtime_task, status_repo, state_machine = make_started_state()
