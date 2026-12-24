@@ -23,7 +23,7 @@ import shutil
 import socket
 import sys
 import urllib.parse
-from multiprocessing import Process
+from multiprocessing import get_all_start_methods, get_context
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
@@ -93,7 +93,10 @@ def url_download(url, filename, data=None, timeout=300):
     :param timeout: (optional) default timeout in seconds.
     :return: `None`.
     """
-    process = Process(target=_url_download, args=(url, filename, data))
+    context = (
+        get_context("fork") if "fork" in get_all_start_methods() else get_context()
+    )
+    process = context.Process(target=_url_download, args=(url, filename, data))
     log.info("Fetching %s -> %s", url, filename)
     process.start()
     process.join(timeout)

@@ -1,4 +1,4 @@
-from multiprocessing import Process, SimpleQueue
+from multiprocessing import get_all_start_methods, get_context
 
 from avocado.core.nrunner.app import BaseRunnerApp
 from avocado.core.nrunner.runner import BaseRunner
@@ -50,8 +50,13 @@ class AnsibleModuleRunner(BaseRunner):
             yield messages.FinishedMessage.get("error", reason)
             return
 
-        queue = SimpleQueue()
-        process = Process(target=self._run_ansible_module, args=(runnable, queue))
+        context = (
+            get_context("fork") if "fork" in get_all_start_methods() else get_context()
+        )
+        queue = context.SimpleQueue()
+        process = context.Process(
+            target=self._run_ansible_module, args=(runnable, queue)
+        )
         process.start()
         yield from self.running_loop(lambda: not queue.empty())
 
