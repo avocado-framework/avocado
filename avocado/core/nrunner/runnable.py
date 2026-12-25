@@ -28,6 +28,9 @@ LOG = logging.getLogger(__name__)
 #: SpawnMethod.STANDALONE_EXECUTABLE compatible spawners
 RUNNERS_REGISTRY_STANDALONE_EXECUTABLE = {}
 
+#: Successfully loaded Python runner classes, keyed by runnable kind.
+RUNNERS_REGISTRY_PYTHON_CLASS = {}
+
 #: The configuration that is known to be used by standalone runners
 STANDALONE_EXECUTABLE_CONFIG_USED = {}
 
@@ -653,14 +656,18 @@ class Runnable:
         :type kind: str
         :returns: a class that inherits from :class:`BaseRunner` or None
         """
+        if kind in RUNNERS_REGISTRY_PYTHON_CLASS:
+            return RUNNERS_REGISTRY_PYTHON_CLASS[kind]
+
         namespace = "avocado.plugins.runnable.runner"
         for ep in get_entry_points_for(namespace):
             if ep.name == kind:
                 try:
                     obj = ep.load()
-                    return obj
                 except ImportError:
                     return
+                RUNNERS_REGISTRY_PYTHON_CLASS[kind] = obj
+                return obj
 
     def pick_runner_class_from_entry_point(self):
         """Selects a runner class from entry points based on kind.

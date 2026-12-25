@@ -99,6 +99,34 @@ class RunnableFromAPI(unittest.TestCase):
         )
         self.assertEqual(runnable.get_json(), expected)
 
+    @unittest.mock.patch.dict(runnable_mod.RUNNERS_REGISTRY_PYTHON_CLASS, clear=True)
+    @unittest.mock.patch.object(runnable_mod, "get_entry_points_for")
+    def test_reuse_runner_class(self, get_entry_points):
+        entry = unittest.mock.Mock()
+        entry.name = "example"
+        entry.load.return_value.CONFIGURATION_USED = []
+        get_entry_points.return_value = [entry]
+
+        for uri in ("first", "second"):
+            runnable = Runnable("example", uri)
+            self.assertIs(runnable.pick_runner_class(), entry.load.return_value)
+
+        get_entry_points.assert_called_once_with("avocado.plugins.runnable.runner")
+        entry.load.assert_called_once_with()
+
+    @unittest.mock.patch.dict(runnable_mod.RUNNERS_REGISTRY_PYTHON_CLASS, clear=True)
+    @unittest.mock.patch.object(runnable_mod, "get_entry_points_for")
+    def test_retry_runner_class_after_import_error(self, get_entry_points):
+        entry = unittest.mock.Mock()
+        entry.name = "example"
+        runner = object()
+        entry.load.side_effect = [ImportError, runner]
+        get_entry_points.return_value = [entry]
+
+        lookup = Runnable.pick_runner_class_from_entry_point_kind
+        self.assertIsNone(lookup("example"))
+        self.assertIs(lookup("example"), runner)
+
     def test_runner_from_runnable_error(self):
         try:
             runnable = Runnable("unsupported_kind", "")
