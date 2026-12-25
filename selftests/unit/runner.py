@@ -1,13 +1,16 @@
+import asyncio
 import multiprocessing
 import os
 import signal
 import sys
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from avocado.core.nrunner.runnable import Runnable
+from avocado.core.status.repo import StatusRepo
 from avocado.core.utils import messages
+from avocado.plugins import runner_nrunner
 from avocado.plugins.runners.avocado_instrumented import AvocadoInstrumentedTestRunner
 from selftests.utils import skipUnlessPathExists
 
@@ -211,6 +214,40 @@ class PickRunner(unittest.TestCase):
 
     def test_pick_runner_command_empty(self):
         self.assertFalse(Runnable.pick_runner_command(self.kind, {}))
+
+
+class RunnerStatusUpdate(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def runner_with_logs(count):
+        runner = runner_nrunner.Runner()
+        runner.status_repo = StatusRepo("job")
+        for index in range(count):
+            runner.status_repo.process_message(
+                messages.LogMessage.get(str(index), id="1-noop", job_id="job")
+            )
+        return runner
+
+    async def test_update_status_yields_after_bounded_batch(self):
+        runner = self.runner_with_logs(3)
+        runner._STATUS_MESSAGES_PER_EVENT_LOOP_TURN = 2
+        runner.tsm = Mock()
+        with patch.object(runner_nrunner, "MessageHandler") as handler:
+            updater = asyncio.create_task(runner._update_status(Mock()))
+            await asyncio.sleep(0)
+            updater.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await updater
+
+        self.assertEqual(handler.return_value.process_message.call_count, 2)
+
+    async def test_wait_for_status_journal_tracks_actual_backlog(self):
+        runner = self.runner_with_logs(1)
+        drain = asyncio.create_task(runner._wait_for_status_journal())
+        await asyncio.sleep(0)
+        self.assertFalse(drain.done())
+
+        runner.status_repo.status_journal_summary_pop()
+        await asyncio.wait_for(drain, 0.5)
 
 
 def _put_logs_and_finish(queue, logs, delay=0):
